@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.99.1-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 # Bind sources read-only and use a single build layer to avoid copying the Rust
 # toolchain/target repeatedly on filesystems whose Docker driver is vfs.
 RUN --mount=type=bind,source=.,target=/src \

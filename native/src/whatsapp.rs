@@ -3,23 +3,32 @@ use crate::domain::{self, Chat, Conversation, Gateway, GatewayError, Message};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use whatsapp_rust::store::{SqliteStoreConfig, Synchronous};
 use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
 use whatsapp_rust::{InboundDurabilityHook, prelude::*};
-use whatsapp_rust_chat_store::{ChatCursor, ChatEntry, ChatStore};
+use whatsapp_rust_chat_store::{ChatCursor, ChatEntry, ChatStore, ContactEntry};
 
 pub struct NativeGateway {
+    details: bool,
+    group_names: Mutex<GroupNames>,
     client: Arc<Client>,
     history: Arc<ChatStore>,
     healthy: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+}
+#[derive(Default)]
+struct GroupNames {
+    values: HashMap<String, String>,
+    retry_at: Option<Instant>,
 }
 struct DurableInbox {
     history: Arc<ChatStore>,
@@ -55,6 +64,9 @@ impl DurableInbox {
 }
 impl NativeGateway {
     pub async fn open(dir: &Path) -> Result<(Arc<Self>, Bot)> {
+        Self::open_with_details(dir, true).await
+    }
+    pub async fn open_with_details(dir: &Path, details: bool) -> Result<(Arc<Self>, Bot)> {
         let backend = SqliteStore::with_config(
             dir.join("whatsapp.db").to_string_lossy().as_ref(),
             SqliteStoreConfig {
@@ -96,12 +108,67 @@ impl NativeGateway {
                 }
             }).build().await?;
         let gateway = Arc::new(Self {
+            details,
+            group_names: Mutex::new(GroupNames::default()),
             client: bot.client(),
             history,
             healthy,
             connected,
         });
         Ok((gateway, bot))
+    }
+    async fn contact_label(&self, id: &str, fallback: &str) -> Result<String, GatewayError> {
+        let jid = Self::jid(id)?;
+        if id.ends_with("@g.us") {
+            let mut names = self.group_names.lock().await;
+            if names
+                .retry_at
+                .is_none_or(|deadline| Instant::now() >= deadline)
+            {
+                names.retry_at = Some(Instant::now() + Duration::from_secs(30));
+                if let Ok(Ok(groups)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.client.groups().get_participating(),
+                )
+                .await
+                {
+                    names.values = groups
+                        .into_iter()
+                        .filter_map(|(id, group)| {
+                            clean_name(&group.subject).map(|name| (id.to_string(), name.to_owned()))
+                        })
+                        .take(4096)
+                        .collect();
+                    names.retry_at = Some(Instant::now() + Duration::from_secs(300));
+                }
+            }
+            return Ok(group_label(
+                id,
+                names.values.get(id).map(String::as_str),
+                fallback,
+            ));
+        }
+        let mapping = failed(self.client.get_lid_pn_entry(&jid).await)?;
+        let alternate = mapping.as_ref().map(|entry| {
+            if jid.is_pn() {
+                format!("{}@lid", entry.lid)
+            } else {
+                format!("{}@s.whatsapp.net", entry.phone_number)
+            }
+        });
+        let (contact, alias) = contact_entries(&self.history, &jid, alternate.as_deref()).await?;
+        let number = if jid.is_pn() {
+            Some(jid.user.to_string())
+        } else {
+            mapping.map(|entry| entry.phone_number.to_string())
+        };
+        Ok(person_label(
+            contact.as_ref(),
+            alias.as_ref(),
+            number.as_deref(),
+            fallback,
+            self.details,
+        ))
     }
     pub async fn flush(&self) -> Result<()> {
         self.history.flush().await?;
@@ -129,10 +196,23 @@ impl Gateway for NativeGateway {
             && self.client.stats().events_dropped == 0
     }
     async fn chats(&self) -> Result<Vec<Chat>, GatewayError> {
-        stored_chats(&self.history).await
+        let mut chats = stored_chats(&self.history).await?;
+        for chat in &mut chats {
+            chat.name = self.contact_label(&chat.id, &chat.name).await?;
+        }
+        Ok(chats)
     }
     async fn conversation(&self, id: &str) -> Result<Conversation, GatewayError> {
-        stored_conversation(&self.history, id).await
+        let mut conversation = stored_conversation(&self.history, id).await?;
+        conversation.chat.name = self
+            .contact_label(&conversation.chat.id, &conversation.chat.name)
+            .await?;
+        for message in &mut conversation.messages {
+            message.sender_name = self
+                .contact_label(&message.sender_id, &message.sender_name)
+                .await?;
+        }
+        Ok(conversation)
     }
     async fn mark_read(&self, conversation: &Conversation) -> Result<(), GatewayError> {
         let jid = Self::jid(&conversation.chat.id)?;
@@ -151,6 +231,109 @@ impl Gateway for NativeGateway {
                 .await,
         )?;
         Ok(())
+    }
+    async fn media(
+        &self,
+        id: &str,
+        message: &str,
+        kind: domain::MediaKind,
+    ) -> Result<domain::Media, GatewayError> {
+        let jid = Self::jid(id)?;
+        let row =
+            failed(self.history.message(&jid, message).await)?.ok_or(GatewayError::NotFound)?;
+        if row.revoked {
+            return Err(GatewayError::NotFound);
+        }
+        let proto = row.message.ok_or(GatewayError::NotFound)?;
+        if proto.is_view_once() {
+            return Err(GatewayError::NotFound);
+        }
+        let proto = proto.get_base_message();
+        let length = match kind {
+            domain::MediaKind::Image => proto.image_message.as_option().and_then(|m| m.file_length),
+            domain::MediaKind::Audio => proto.audio_message.as_option().and_then(|m| m.file_length),
+        };
+        if length.is_some_and(|len| len > domain::MEDIA_MAX as u64) {
+            return Err(GatewayError::Failed);
+        }
+        // View-once messages are deliberately not unwrapped for persistent access.
+        let downloadable: &dyn whatsapp_rust::wacore::download::Downloadable = match kind {
+            domain::MediaKind::Image => proto
+                .image_message
+                .as_option()
+                .ok_or(GatewayError::NotFound)?,
+            domain::MediaKind::Audio => proto
+                .audio_message
+                .as_option()
+                .ok_or(GatewayError::NotFound)?,
+        };
+        let data = failed(
+            self.client
+                .download_to_writer(downloadable, LimitedMedia(std::io::Cursor::new(Vec::new())))
+                .await,
+        )?
+        .0
+        .into_inner();
+        let mime = kind.mime(&data).ok_or(GatewayError::Failed)?;
+        Ok(domain::Media { bytes: data, mime })
+    }
+    async fn send_media(
+        &self,
+        id: &str,
+        kind: domain::MediaKind,
+        bytes: Vec<u8>,
+    ) -> Result<(), GatewayError> {
+        if !self.ready() {
+            return Err(GatewayError::Unavailable);
+        }
+        if bytes.is_empty() || bytes.len() > domain::MEDIA_MAX {
+            return Err(GatewayError::Failed);
+        }
+        let mime = kind.mime(&bytes).ok_or(GatewayError::Failed)?;
+        let jid = Self::jid(id)?;
+        let media_type = match kind {
+            domain::MediaKind::Image => whatsapp_rust::wacore::download::MediaType::Image,
+            domain::MediaKind::Audio => whatsapp_rust::wacore::download::MediaType::Audio,
+        };
+        let upload = failed(
+            self.client
+                .upload(bytes, media_type, whatsapp_rust::UploadOptions::default())
+                .await,
+        )?;
+        let mut message = wa::Message::default();
+        match kind {
+            domain::MediaKind::Image => {
+                message.image_message = MessageField::some(wa::message::ImageMessage {
+                    url: Some(upload.url),
+                    direct_path: Some(upload.direct_path),
+                    media_key: Some(upload.media_key.to_vec()),
+                    file_sha256: Some(upload.file_sha256.to_vec()),
+                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                    file_length: Some(upload.file_length),
+                    mimetype: Some(mime.into()),
+                    ..Default::default()
+                })
+            }
+            domain::MediaKind::Audio => {
+                message.audio_message = MessageField::some(wa::message::AudioMessage {
+                    url: Some(upload.url),
+                    direct_path: Some(upload.direct_path),
+                    media_key: Some(upload.media_key.to_vec()),
+                    file_sha256: Some(upload.file_sha256.to_vec()),
+                    file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+                    file_length: Some(upload.file_length),
+                    mimetype: Some(mime.into()),
+                    ptt: Some(false),
+                    ..Default::default()
+                })
+            }
+        }
+        let sent = failed(self.client.send_message(jid.clone(), message.clone()).await)?;
+        failed(
+            self.history
+                .record_outgoing(&jid, sent.message_id, &message, chrono::Utc::now()),
+        )?;
+        failed(self.history.flush().await)
     }
     async fn send(&self, id: &str, text: &str) -> Result<(), GatewayError> {
         if !self.ready() {
@@ -201,21 +384,90 @@ async fn stored_chats(history: &ChatStore) -> Result<Vec<Chat>, GatewayError> {
     }
 }
 
+fn clean_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !domain::valid_id(value)).then_some(value)
+}
+fn group_label(id: &str, fetched: Option<&str>, fallback: &str) -> String {
+    fetched
+        .and_then(clean_name)
+        .or_else(|| clean_name(fallback))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Group {}", id.split('@').next().unwrap_or(id)))
+}
+async fn contact_entries(
+    history: &ChatStore,
+    jid: &Jid,
+    alternate: Option<&str>,
+) -> Result<(Option<ContactEntry>, Option<ContactEntry>), GatewayError> {
+    let primary = failed(history.contact(jid).await)?;
+    let alias = match alternate {
+        Some(id) => failed(history.contact(&NativeGateway::jid(id)?).await)?,
+        None => None,
+    };
+    Ok((primary, alias))
+}
+fn saved_name<'a>(contacts: &[Option<&'a ContactEntry>]) -> Option<&'a str> {
+    contacts
+        .iter()
+        .flatten()
+        .filter_map(|c| c.full_name.as_deref().and_then(clean_name))
+        .next()
+        .or_else(|| {
+            contacts
+                .iter()
+                .flatten()
+                .filter_map(|c| c.first_name.as_deref().and_then(clean_name))
+                .next()
+        })
+}
+fn person_label(
+    primary: Option<&ContactEntry>,
+    alias: Option<&ContactEntry>,
+    number: Option<&str>,
+    fallback: &str,
+    details: bool,
+) -> String {
+    let contacts = [primary, alias];
+    if let Some(name) = saved_name(&contacts) {
+        return name.to_owned();
+    }
+    let name = contacts
+        .iter()
+        .flatten()
+        .flat_map(|c| [&c.push_name, &c.business_name])
+        .filter_map(|n| n.as_deref().and_then(clean_name))
+        .next()
+        .or_else(|| clean_name(fallback));
+    match (name, number, details) {
+        (Some(name), Some(number), true) => format!("{name} (+{number})"),
+        (Some(name), _, _) => name.to_owned(),
+        (None, Some(number), _) => format!("+{number}"),
+        _ => "Unknown contact (number unavailable)".to_owned(),
+    }
+}
 async fn chat_name(history: &ChatStore, chat: &ChatEntry) -> Result<String, GatewayError> {
-    if let Some(name) = chat.name.as_deref().filter(|name| !name.trim().is_empty()) {
-        return Ok(name.to_owned());
+    let id = chat.jid.to_string();
+    if id.ends_with("@g.us") {
+        return Ok(group_label(
+            &id,
+            None,
+            chat.name.as_deref().unwrap_or_default(),
+        ));
     }
     let contact = failed(history.contact(&chat.jid).await)?;
-    Ok(contact
-        .as_ref()
-        .and_then(|c| {
-            [&c.full_name, &c.first_name, &c.push_name, &c.business_name]
-                .into_iter()
-                .filter_map(|name| name.as_deref())
-                .find(|name| !name.trim().is_empty())
+    Ok(saved_name(&[contact.as_ref()])
+        .or_else(|| {
+            contact.as_ref().and_then(|c| {
+                [&c.push_name, &c.business_name]
+                    .into_iter()
+                    .filter_map(|n| n.as_deref().and_then(clean_name))
+                    .next()
+            })
         })
+        .or_else(|| chat.name.as_deref().and_then(clean_name))
         .map(str::to_owned)
-        .unwrap_or_else(|| chat.jid.to_string()))
+        .unwrap_or(id))
 }
 
 async fn stored_conversation(history: &ChatStore, id: &str) -> Result<Conversation, GatewayError> {
@@ -251,7 +503,7 @@ async fn stored_conversation(history: &ChatStore, id: &str) -> Result<Conversati
             },
             from_me: row.from_me,
             time: row.timestamp.format("%H:%M").to_string(),
-            media: (kind != "text").then(|| kind.to_owned()),
+            media: (!row.revoked && kind != "text").then(|| kind.to_owned()),
         });
     }
     Ok(Conversation {
@@ -268,6 +520,96 @@ async fn stored_conversation(history: &ChatStore, id: &str) -> Result<Conversati
 mod tests {
     use super::*;
     use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+    fn contact(id: &str, saved: Option<&str>, profile: Option<&str>) -> ContactEntry {
+        ContactEntry {
+            jid: id.parse().unwrap(),
+            full_name: saved.map(str::to_owned),
+            first_name: None,
+            push_name: profile.map(str::to_owned),
+            business_name: None,
+        }
+    }
+    #[test]
+    fn contact_names_prefer_saved_alias_and_filter_identifiers() {
+        let primary = contact("456@lid", None, Some("Profile"));
+        let alias = contact("123@s.whatsapp.net", Some("Saved name"), None);
+        for details in [false, true] {
+            assert_eq!(
+                person_label(
+                    Some(&primary),
+                    Some(&alias),
+                    Some("123"),
+                    "Old history name",
+                    details
+                ),
+                "Saved name"
+            );
+        }
+        assert_eq!(
+            person_label(Some(&primary), None, Some("123"), "Old", true),
+            "Profile (+123)"
+        );
+        assert_eq!(
+            person_label(Some(&primary), None, Some("123"), "Old", false),
+            "Profile"
+        );
+        assert_eq!(
+            person_label(None, None, None, "456@lid", true),
+            "Unknown contact (number unavailable)"
+        );
+        assert_eq!(
+            person_label(None, None, Some("123"), "123@s.whatsapp.net", true),
+            "+123"
+        );
+    }
+    #[test]
+    fn groups_prefer_metadata_and_never_display_email_like_ids() {
+        assert_eq!(
+            group_label("123@g.us", Some("New group"), "Old group"),
+            "New group"
+        );
+        assert_eq!(group_label("123@g.us", None, "Old group"), "Old group");
+        assert_eq!(group_label("123@g.us", None, "123@g.us"), "Group 123");
+        assert_eq!(group_label("123@g.us", Some("  "), ""), "Group 123");
+    }
+    #[tokio::test]
+    async fn stored_contacts_are_resolved_in_both_alias_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SqliteStore::new(dir.path().join("aliases.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let history = ChatStore::new(&backend).await.unwrap();
+        let inbox = DurableInbox {
+            history: history.clone(),
+            gate: Mutex::new(()),
+            healthy: Arc::new(AtomicBool::new(true)),
+        };
+        inbox
+            .persist(&[
+                incoming("123@s.whatsapp.net", "Phone name", 1700000000),
+                incoming("456@lid", "Lid name", 1700000001),
+            ])
+            .await
+            .unwrap();
+        let (pn, lid) = contact_entries(
+            &history,
+            &"123@s.whatsapp.net".parse().unwrap(),
+            Some("456@lid"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pn.unwrap().push_name.as_deref(), Some("Phone name"));
+        assert_eq!(lid.unwrap().push_name.as_deref(), Some("Lid name"));
+        let (lid, pn) = contact_entries(
+            &history,
+            &"456@lid".parse().unwrap(),
+            Some("123@s.whatsapp.net"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pn.unwrap().push_name.as_deref(), Some("Phone name"));
+        assert_eq!(lid.unwrap().push_name.as_deref(), Some("Lid name"));
+    }
     fn incoming(id: &str, push_name: &str, timestamp: i64) -> InboundMessage {
         let jid: Jid = id.parse().unwrap();
         InboundMessage::builder()
@@ -464,5 +806,45 @@ mod tests {
         // A separately opened query view sees the durable commit, not a cache.
         let second = ChatStore::new(&backend).await.unwrap();
         assert_eq!(second.messages(&jid, None, 10).await.unwrap().len(), 1);
+    }
+}
+
+// Bound plaintext growth even when a peer advertises a misleading file length.
+struct LimitedMedia(std::io::Cursor<Vec<u8>>);
+impl std::io::Write for LimitedMedia {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.position().saturating_add(bytes.len() as u64) > domain::MEDIA_MAX as u64 {
+            return Err(std::io::Error::other("Media exceeds 8 MiB"));
+        }
+        std::io::Write::write(&mut self.0, bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl std::io::Seek for LimitedMedia {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.0, pos)
+    }
+}
+impl whatsapp_rust::wacore::download::DownloadWriter for LimitedMedia {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.0.get_mut().truncate(len as usize);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod media_limit_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    #[test]
+    fn download_writer_rejects_growth_past_limit() {
+        let mut writer = LimitedMedia(std::io::Cursor::new(Vec::new()));
+        writer
+            .seek(SeekFrom::Start(domain::MEDIA_MAX as u64))
+            .unwrap();
+        assert!(writer.write_all(b"x").is_err());
+        assert!(writer.0.get_ref().is_empty());
     }
 }

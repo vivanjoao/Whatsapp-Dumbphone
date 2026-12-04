@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -44,6 +44,11 @@ pub fn router(app: App) -> Router {
         .route("/chat/{id}", get(conversation))
         .route("/login", post(login))
         .route("/send", post(send))
+        .route("/media/{chat}/{message}/{kind}", get(media))
+        .route(
+            "/send-media/{chat}/{kind}",
+            post(send_media).layer(DefaultBodyLimit::max(crate::domain::MEDIA_MAX + 65536)),
+        )
         .route("/health/live", get(|| async { "ok" }))
         .route("/health/ready", get(ready))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -64,13 +69,13 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     };
     let mut response = response;
     for (key, value) in [
-        ("cache-control", "no-store"),
+        ("cache-control", "no-store, no-transform"),
         ("referrer-policy", "no-referrer"),
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     ] {
         response.headers_mut().insert(
@@ -303,7 +308,7 @@ async fn conversation(
     // A fresh public nonce forces Refresh to perform a GET even when the
     // current URL already points at the end-of-history fragment.
     let refresh_id = auth::random();
-    Html(views::conversation(
+    Html(views::conversation_with_media(
         &conversation,
         &chats,
         &csrf,
@@ -314,6 +319,17 @@ async fn conversation(
         read_failed,
         sidebar_failed,
         &refresh_id,
+        Some(&app.config),
+        &app.auth.issue(&format!(
+            "media:{}:{}:audio",
+            principal.context(),
+            conversation.chat.id
+        )),
+        &app.auth.issue(&format!(
+            "media:{}:{}:image",
+            principal.context(),
+            conversation.chat.id
+        )),
     ))
     .into_response()
 }
@@ -452,4 +468,136 @@ async fn send(State(app): State<App>, headers: HeaderMap, Form(form): Form<SendF
     .href(&format!("/chat/{}", views::url(&form.to)));
     let target = format!("{target}#messages-end");
     Redirect::to(&target).into_response()
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    token: Option<String>,
+    #[serde(default)]
+    view: views::Layout,
+    #[serde(default)]
+    csrf: String,
+}
+fn media_enabled(config: &Config, kind: crate::domain::MediaKind, sending: bool) -> bool {
+    use crate::domain::MediaKind;
+    match (kind, sending) {
+        (MediaKind::Audio, true) => config.send_audio,
+        (MediaKind::Image, true) => config.send_images,
+        (MediaKind::Audio, false) => config.receive_audio,
+        (MediaKind::Image, false) => config.receive_images,
+    }
+}
+async fn media(
+    State(app): State<App>,
+    Path((chat, message, kind)): Path<(String, String, crate::domain::MediaKind)>,
+    Query(query): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize(&app, &headers, query.token.as_deref(), "/", query.view).await
+    {
+        return *response;
+    }
+    if !media_enabled(&app.config, kind, false) || !valid_id(&chat) || message.len() > 200 {
+        return error(StatusCode::NOT_FOUND, "Media unavailable.");
+    }
+    let Ok(_permit) = app.sends.clone().try_acquire_owned() else {
+        return unavailable();
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        app.gateway.media(&chat, &message, kind),
+    )
+    .await
+    {
+        Ok(Ok(media)) => (
+            [
+                (header::CONTENT_TYPE, media.mime),
+                (header::CONTENT_DISPOSITION, "inline"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            media.bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => gateway_error(err),
+        Err(_) => unavailable(),
+    }
+}
+async fn send_media(
+    State(app): State<App>,
+    Path((chat, kind)): Path<(String, crate::domain::MediaKind)>,
+    Query(query): Query<MediaQuery>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let principal = match authorize(&app, &headers, query.token.as_deref(), "/", query.view).await {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    if !valid_id(&chat) || !media_enabled(&app.config, kind, true) {
+        return error(StatusCode::FORBIDDEN, "Media sending disabled.");
+    }
+    if !app.auth.verify(
+        &format!("media:{}:{}:{}", principal.context(), chat, kind.as_str()),
+        &query.csrf,
+    ) {
+        return error(StatusCode::FORBIDDEN, "Invalid or expired form.");
+    }
+    if !app.gateway.ready() {
+        return unavailable();
+    }
+    let Ok(_permit) = app.sends.clone().try_acquire_owned() else {
+        return unavailable();
+    };
+    let mut data = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid upload or file too large."),
+        };
+        if field.name() != Some("file") || data.is_some() {
+            return error(StatusCode::BAD_REQUEST, "Choose exactly one file.");
+        }
+        let bytes = match field.bytes().await {
+            Ok(bytes) if !bytes.is_empty() && bytes.len() <= crate::domain::MEDIA_MAX => bytes,
+            _ => return error(StatusCode::BAD_REQUEST, "Maximum file size is 8 MiB."),
+        };
+        if kind.mime(&bytes).is_none() {
+            return error(StatusCode::BAD_REQUEST, "Unsupported file format.");
+        }
+        data = Some(bytes.to_vec());
+    }
+    let Some(bytes) = data else {
+        return error(StatusCode::BAD_REQUEST, "Choose a file.");
+    };
+    match app.store.reserve(&query.csrf).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Form already submitted. Check the conversation before sending again.",
+            );
+        }
+        Err(_) => return internal(),
+    }
+    let sent = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            app.gateway.send_media(&chat, kind, bytes)
+        )
+        .await,
+        Ok(Ok(()))
+    );
+    if app.store.finish(&query.csrf, sent).await.is_err() || !sent {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Delivery could not be confirmed. Check the conversation before sending again.",
+        );
+    }
+    let target = views::Context {
+        token: principal.legacy(),
+        layout: query.view,
+    }
+    .href(&format!("/chat/{}", views::url(&chat)));
+    Redirect::to(&format!("{target}#messages-end")).into_response()
 }

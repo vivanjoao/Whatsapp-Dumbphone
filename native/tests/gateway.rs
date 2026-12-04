@@ -92,6 +92,16 @@ impl Gateway for Fake {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+    async fn media(&self, _: &str, _: &str, _: MediaKind) -> Result<Media, GatewayError> {
+        Ok(Media {
+            bytes: b"ID3fixture".to_vec(),
+            mime: "audio/mpeg",
+        })
+    }
+    async fn send_media(&self, _: &str, _: MediaKind, _: Vec<u8>) -> Result<(), GatewayError> {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
     async fn send(&self, _: &str, _: &str) -> Result<(), GatewayError> {
         self.sends.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
@@ -280,7 +290,7 @@ async fn unauthenticated_token_types_and_disabled_mode() {
     }
     let res = call(f.router(), "GET", &format!("/?token={TOKEN}"), None, None).await;
     assert_eq!(res.status, 200);
-    assert_eq!(res.headers["cache-control"], "no-store");
+    assert_eq!(res.headers["cache-control"], "no-store, no-transform");
     assert_eq!(res.headers["referrer-policy"], "no-referrer");
     f.app.config = Arc::new(Config {
         token: None,
@@ -821,4 +831,81 @@ async fn compact_login_and_cookie_exchange_keep_the_selected_layout() {
         Some("/chat/123%40s.whatsapp.net?view=compact")
     );
     assert!(!exchange.location.unwrap().contains(TOKEN));
+}
+
+#[tokio::test]
+async fn media_download_requires_auth_and_respects_independent_switches() {
+    let mut f = Fixture::new().await;
+    let path = format!("/media/{ID}/message-id/audio");
+    assert_eq!(
+        call(f.router(), "GET", &path, None, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let path = format!("{path}?token={TOKEN}");
+    let response = call(f.router(), "GET", &path, None, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["cache-control"], "no-store, no-transform");
+    assert_eq!(response.headers["content-type"], "audio/mpeg");
+    Arc::make_mut(&mut f.app.config).receive_audio = false;
+    assert_eq!(
+        call(f.router(), "GET", &path, None, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(f.app.config.send_audio);
+}
+async fn upload(f: &Fixture, kind: &str, csrf: &str) -> StatusCode {
+    let request = Request::builder().method("POST")
+        .uri(format!("/send-media/{ID}/{kind}?token={TOKEN}&csrf={}", views::url(csrf)))
+        .header("content-type", "multipart/form-data; boundary=fixture")
+        .body(Body::from("--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\nID3fixture\r\n--fixture--\r\n")).unwrap();
+    f.router().oneshot(request).await.unwrap().status()
+}
+#[tokio::test]
+async fn media_upload_is_bound_to_action_and_reserved_before_send() {
+    let mut f = Fixture::new().await;
+    let page = call(
+        f.router(),
+        "GET",
+        &format!("/chat/{ID}?token={TOKEN}"),
+        None,
+        None,
+    )
+    .await;
+    let action = page
+        .text
+        .split("action=\"")
+        .find(|part| part.starts_with("/send-media/") && part.contains("/audio?"))
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let csrf = action.split("csrf=").nth(1).unwrap();
+    let csrf = urlencoding::decode(csrf).unwrap();
+    assert_eq!(upload(&f, "audio", "invalid").await, StatusCode::FORBIDDEN);
+    assert_eq!(upload(&f, "image", &csrf).await, StatusCode::FORBIDDEN);
+    Arc::make_mut(&mut f.app.config).send_audio = false;
+    assert_eq!(upload(&f, "audio", &csrf).await, StatusCode::FORBIDDEN);
+    Arc::make_mut(&mut f.app.config).send_audio = true;
+    assert_eq!(upload(&f, "audio", &csrf).await, StatusCode::SEE_OTHER);
+    assert_eq!(upload(&f, "audio", &csrf).await, StatusCode::CONFLICT);
+    assert_eq!(f.fake.sends.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn media_flags_validate_boolean_values() {
+    for key in [
+        "UNKNOWN_CONTACT_DETAILS",
+        "RECEIVE_AUDIO",
+        "SEND_AUDIO",
+        "RECEIVE_IMAGES",
+        "SEND_IMAGES",
+    ] {
+        let mut values = HashMap::from([
+            ("PASSWORD".into(), "unique-test-password".into()),
+            ("SESSION_SECRET".into(), "a".repeat(64)),
+        ]);
+        values.insert(key.to_owned(), "false".into());
+        assert!(Config::from_values(values.clone()).is_ok());
+        values.insert(key.to_owned(), "invalid".into());
+        assert!(Config::from_values(values).is_err());
+    }
 }

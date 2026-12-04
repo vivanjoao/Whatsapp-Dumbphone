@@ -71,7 +71,8 @@ async fn run(config: Config) -> Result<()> {
     let store = Store::open(&config.data_dir.join("web.db")).await?;
     store.prune().await?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let (gateway, bot) = NativeGateway::open(&config.data_dir).await?;
+    let (gateway, bot) =
+        NativeGateway::open_with_details(&config.data_dir, config.unknown_contact_details).await?;
     let app = http::router(App::new(config, store.clone(), gateway.clone()));
     let mut bot = bot.spawn();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

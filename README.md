@@ -103,7 +103,7 @@ quiser preservar credenciais e histórico.
 
 ## Execução nativa e desenvolvimento
 
-Rust 1.99.1 (fixado em `rust-toolchain.toml`) e toolchain C para SQLite/ring.
+Rust 1.100.1 (fixado em `rust-toolchain.toml`) e toolchain C para SQLite/ring.
 Não é necessário instalar Node, Chromium, SQLite de sistema ou protoc.
 
 ```sh
@@ -251,3 +251,38 @@ A biblioteca é uma implementação não oficial do protocolo. Mudanças do What
 podem exigir atualização; a migração não torna o serviço uma API oficial. Consulte
 as condições e limitações do [projeto upstream](https://github.com/oxidezap/whatsapp-rust)
 antes de vincular uma conta importante.
+
+## Contatos desconhecidos e mídia
+
+As opções abaixo aceitam `true` e `false`, com padrão `true`. Reinicie/recrie o
+container após alterar o `.env` (`docker compose up -d --force-recreate`).
+
+| Variável | Comportamento |
+| --- | --- |
+| `UNKNOWN_CONTACT_DETAILS` | Mostra juntos nome de perfil e número de contatos sem nome salvo na agenda. |
+| `RECEIVE_AUDIO` | Permite abrir/reproduzir áudios do histórico. |
+| `SEND_AUDIO` | Permite enviar arquivos de áudio. |
+| `RECEIVE_IMAGES` | Permite abrir/exibir imagens do histórico. |
+| `SEND_IMAGES` | Permite enviar arquivos de imagem. |
+
+A opção de contatos afeta lista, cabeçalho e remetentes. O número depende do
+mapeamento fornecido pelo WhatsApp; um LID nunca é apresentado como telefone.
+Nomes salvos na agenda têm prioridade sobre nomes de perfil e do histórico.
+A busca considera telefone e LID associados. Com a opção desligada, o número
+não é acrescentado ao nome de perfil; quando nenhum nome está disponível,
+exibe-se o telefone conhecido ou uma indicação de contato desconhecido.
+Os títulos dos grupos são consultados nos metadados do WhatsApp, com cache de
+cinco minutos e prazo de três segundos para a consulta. Se ela falhar, o último
+título conhecido é preservado e uma nova tentativa pode ocorrer após 30 segundos.
+Grupos sem título disponível aparecem como `Group <identificador>`.
+
+Recebimento desativado mantém os marcadores de mídia no histórico e bloqueia o
+endpoint de download. O protocolo continua sincronizando os metadados das
+mensagens. Os controles de envio e recebimento são independentes.
+
+Uploads e downloads têm limite de 8 MiB. Imagens aceitas: JPEG e PNG.
+Áudio: Ogg, MP3, AMR e M4A. O envio usa o seletor de arquivos do navegador.
+O áudio é enviado como arquivo de áudio, sem gravação pelo microfone. A reprodução
+depende dos codecs do navegador/aparelho; existe um link para abrir o anexo.
+Mídias expiradas, removidas ou de visualização única podem estar indisponíveis.
+Não há transcodificação. Downloads exigem autenticação e usam `no-store`.
