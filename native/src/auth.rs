@@ -1,5 +1,4 @@
-use hmac::{Hmac, Mac};
-use rand::RngCore;
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -12,8 +11,7 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 pub fn random() -> String {
-    let mut bytes = [0; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let bytes: [u8; 32] = rand::random();
     hex::encode(bytes)
 }
 pub fn digest(value: &str) -> String {
@@ -22,7 +20,11 @@ pub fn digest(value: &str) -> String {
 pub fn equal(a: &str, b: &str) -> bool {
     !a.is_empty()
         && !b.is_empty()
-        && bool::from(Sha256::digest(a.as_bytes()).ct_eq(&Sha256::digest(b.as_bytes())))
+        && bool::from(
+            Sha256::digest(a.as_bytes())
+                .as_slice()
+                .ct_eq(Sha256::digest(b.as_bytes()).as_slice()),
+        )
 }
 #[derive(Clone)]
 pub struct Auth {

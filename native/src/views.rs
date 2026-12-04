@@ -142,7 +142,7 @@ fn sidebar(chats: &[Chat], current: Option<&str>, context: Context<'_>, failed: 
         };
         let badge = if chat.unread > 0 {
             format!(
-                "<span class=\"unread-badge\" aria-label=\"{} unread messages\">{}</span>",
+                "<span class=\"unread-badge\" aria-label=\"{} unread messages\"> ({})</span>",
                 chat.unread, chat.unread
             )
         } else {
@@ -185,7 +185,8 @@ pub fn chats(chats: &[Chat], context: Context<'_>) -> String {
     let nav = sidebar(chats, None, context, false);
     page(format!("{nav}{welcome}"), "list", "Conversations", context)
 }
-pub fn conversation(
+#[allow(clippy::too_many_arguments)]
+pub fn conversation_with_media(
     conversation: &Conversation,
     chats: &[Chat],
     csrf: &str,
@@ -193,6 +194,9 @@ pub fn conversation(
     read_failed: bool,
     sidebar_failed: bool,
     refresh_id: &str,
+    config: Option<&crate::config::Config>,
+    audio_csrf: &str,
+    image_csrf: &str,
 ) -> String {
     let path = format!("/chat/{}", url(&conversation.chat.id));
     let refresh_path = context.href(&path);
@@ -224,13 +228,80 @@ pub fn conversation(
     for msg in &conversation.messages {
         let own = if msg.from_me { " message--own" } else { "" };
         let sender = if msg.from_me { "You" } else { &msg.sender_name };
-        let media = msg
+        let mut media = msg
             .media
             .as_ref()
             .map(|kind| format!("<span class=\"media-tag\">[{}]</span>", escape(kind)))
             .unwrap_or_default();
+        if let Some(config) = config {
+            let enabled = match msg.media.as_deref() {
+                Some("image") => config.receive_images,
+                Some("audio") => config.receive_audio,
+                _ => false,
+            };
+            if enabled {
+                let source = escape(&context.href(&format!(
+                    "/media/{}/{}/{}",
+                    url(&conversation.chat.id),
+                    url(&msg.id),
+                    msg.media.as_deref().unwrap_or_default()
+                )));
+                media.push_str(&format!("<p><a href=\"{source}\">Open attachment</a></p>"));
+                if msg.media.as_deref() == Some("image") {
+                    media.push_str(&format!("<img src=\"{source}\" alt=\"Image attachment\" style=\"max-width:100%;height:auto\">"));
+                } else {
+                    media.push_str(&format!("<audio controls preload=\"none\" src=\"{source}\" style=\"max-width:100%\">Open attachment to listen.</audio>"));
+                }
+            }
+        }
         body.push_str(&format!("<article class=\"message{own}\"><div class=\"bubble\"><span class=\"message-author\">{}</span>{media}<p class=\"message-text\">{}</p><time class=\"message-time\" title=\"UTC\">{}</time></div></article>", escape(sender), escape(&msg.text), escape(&msg.time)));
     }
     body.push_str(&format!("<span id=\"messages-end\"></span></div><form class=\"composer\" action=\"/send\" method=\"post\">{}{}{}<label class=\"compose-label\" for=\"message\">Message</label><div class=\"compose-row\"><textarea id=\"message\" name=\"msg\" cols=\"12\" rows=\"2\" placeholder=\"Write a message…\" required></textarea><button type=\"submit\">Send{}</button></div><p class=\"composer-note\">Up to 4,096 characters. Refresh to see new messages.</p></form>{}</section>", hidden("to",&conversation.chat.id), hidden("csrf",csrf), context.fields(), icon("send"), footer(&path,context, "Refresh for new messages")));
+    if let Some(config) = config {
+        let mut forms = String::new();
+        for (kind, enabled, csrf, accept) in [
+            ("audio", config.send_audio, audio_csrf, "audio/*"),
+            (
+                "image",
+                config.send_images,
+                image_csrf,
+                "image/jpeg,image/png",
+            ),
+        ] {
+            if enabled {
+                let action = context.href(&format!(
+                    "/send-media/{}/{kind}",
+                    url(&conversation.chat.id)
+                ));
+                let sep = if action.contains('?') { '&' } else { '?' };
+                forms.push_str(&format!("<form class=\"media-composer\" action=\"{}\" method=\"post\" enctype=\"multipart/form-data\"><label>Send {kind} (up to 8 MiB) <input type=\"file\" name=\"file\" accept=\"{accept}\" required></label><button type=\"submit\">Send {kind}</button></form>", escape(&format!("{action}{sep}csrf={}", url(csrf)))));
+            }
+        }
+        body = body.replacen("</section>", &format!("{forms}</section>"), 1);
+    }
     page(body, "chat", &conversation.chat.name, context)
+}
+
+// Existing preview/test callers retain their text-only rendering contract.
+pub fn conversation(
+    conversation: &Conversation,
+    chats: &[Chat],
+    csrf: &str,
+    context: Context<'_>,
+    read_failed: bool,
+    sidebar_failed: bool,
+    refresh_id: &str,
+) -> String {
+    conversation_with_media(
+        conversation,
+        chats,
+        csrf,
+        context,
+        read_failed,
+        sidebar_failed,
+        refresh_id,
+        None,
+        "",
+        "",
+    )
 }

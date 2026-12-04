@@ -3,6 +3,11 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 #[derive(Clone)]
 pub struct Config {
+    pub unknown_contact_details: bool,
+    pub receive_audio: bool,
+    pub send_audio: bool,
+    pub receive_images: bool,
+    pub send_images: bool,
     pub password: String,
     pub secret: String,
     pub token: Option<String>,
@@ -59,6 +64,11 @@ impl Config {
             Ok(value)
         };
         Ok(Self {
+            unknown_contact_details: boolean("UNKNOWN_CONTACT_DETAILS", true)?,
+            receive_audio: boolean("RECEIVE_AUDIO", true)?,
+            send_audio: boolean("SEND_AUDIO", true)?,
+            receive_images: boolean("RECEIVE_IMAGES", true)?,
+            send_images: boolean("SEND_IMAGES", true)?,
             password,
             secret,
             token: (!token.is_empty()).then_some(token),

@@ -90,7 +90,7 @@ def run(base_url: str, artifacts: Path):
             assert page.locator("script, link[rel=stylesheet], img").count() == 0
             assert page.locator("#message").is_visible()
             assert_small_text_contrast(page)
-            assert page.get_by_role("button", name="Send").is_visible()
+            assert page.get_by_role("button", name="Send", exact=True).is_visible()
             assert page.locator(".message--own").count() > 0
             assert page.locator(".message:not(.message--own)").count() > 0
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name

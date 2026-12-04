@@ -53,3 +53,7 @@ h2{font-size:15px}
 .login-panel button{display:block;margin-top:12px}
 .login-description,.login-note{color:#65736b;font-size:11px}
 .login-note{margin-top:14px}
+
+.media-composer{padding:6px 8px;border-top:1px solid #dce4df;min-width:0}
+.media-composer label,.media-composer input{display:block;width:100%;min-width:0}
+.media-composer button{margin-top:4px}
